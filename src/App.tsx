@@ -1,141 +1,189 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
-import { useTasks } from './data/store';
-import type { Task } from './data/types';
-import { ActionSheet } from './components/ActionSheet';
-import { BottomSheet } from './components/BottomSheet';
-import { NavBar, type NavItem } from './components/NavBar';
-import { TaskForm } from './components/TaskForm';
-import { ScheduleView } from './views/ScheduleView';
-import { SettingsView } from './views/SettingsView';
-import { TasksView } from './views/TasksView';
-import { TodayView } from './views/TodayView';
+import type { IdeaInput, VaultState } from './api/types';
+import { IconButton } from './components/Button';
+import { Composer } from './components/Composer';
+import { Icon } from './components/Icon';
+import { Sheet } from './components/Sheet';
+import { Sidebar } from './components/Sidebar';
+import { ToastView } from './components/ToastView';
+import { ALL_IDEAS, SECTIONS, type Section } from './lib/sections';
+import { useIsWide } from './lib/useIsWide';
+import { useShortcuts } from './lib/useShortcuts';
+import { VaultProvider, useVault } from './store/vault';
 import { haptics } from './tma/haptics';
-import { initTheme } from './tma/theme';
-import { initViewport } from './tma/viewport';
-import { initTelegram, isTelegram } from './tma/webApp';
+import { useBackButton } from './tma/useBackButton';
+import { isTelegram } from './tma/webApp';
+import { LoadFailed, Loading, OutsideTelegram } from './views/Gate';
+import { IdeaDetail } from './views/IdeaDetail';
+import { IdeasView, type IdeaFilter } from './views/IdeasView';
+import { MoreView } from './views/MoreView';
+import { ProjectDetail } from './views/ProjectDetail';
+import { ProjectsView } from './views/ProjectsView';
 
-type Tab = 'today' | 'tasks' | 'schedule' | 'settings';
-const ORDER: Tab[] = ['today', 'tasks', 'schedule', 'settings'];
-
-const icon = (d: string) => (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-    <path d={d} />
-  </svg>
-);
-
-const NAV: NavItem[] = [
-  { id: 'today', label: 'Сьогодні', icon: icon('M12 3v2M12 19v2M3 12h2M19 12h2M12 8a4 4 0 100 8 4 4 0 000-8z') },
-  { id: 'tasks', label: 'Завдання', icon: icon('M9 6h11M9 12h11M9 18h11M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2') },
-  { id: 'schedule', label: 'Розклад', icon: icon('M4 6h16v14H4zM4 10h16M8 3v4M16 3v4') },
-  { id: 'settings', label: 'Налаштування', icon: icon('M4 7h10M18 7h2M4 17h2M10 17h10M16 4v6M8 14v6') },
-];
+type Detail = { type: 'idea' | 'project'; id: number };
 
 export default function App() {
-  const { tasks, add, toggle, remove } = useTasks();
-  const [tab, setTab] = useState<Tab>('today');
-  const [dir, setDir] = useState(1);
-  const [adding, setAdding] = useState(false);
-  const [selected, setSelected] = useState<Task | null>(null);
-
-  useEffect(() => {
-    initTelegram();
-    const offTheme = initTheme();
-    const offViewport = initViewport();
-    return () => {
-      offTheme();
-      offViewport();
-    };
-  }, []);
-
-  const changeTab = useCallback(
-    (next: string) => {
-      const n = next as Tab;
-      setDir(ORDER.indexOf(n) > ORDER.indexOf(tab) ? 1 : -1);
-      setTab(n);
-    },
-    [tab],
-  );
-
-  const view = {
-    today: <TodayView tasks={tasks} onToggle={toggle} onMore={setSelected} />,
-    tasks: <TasksView tasks={tasks} onToggle={toggle} onMore={setSelected} />,
-    schedule: <ScheduleView />,
-    settings: <SettingsView />,
-  }[tab];
-
   return (
     <MotionConfig reducedMotion="user">
-      <div className="mx-auto flex w-full max-w-xl flex-col bg-surface" style={{ height: 'var(--app-vh)' }}>
-        {!isTelegram && (
-          <div className="shrink-0 bg-accent px-3 py-1 text-center text-xs font-medium text-accent-fg">
-            Demo mode
-          </div>
+      {isTelegram ? (
+        <VaultProvider>
+          <Root />
+          <ToastView />
+        </VaultProvider>
+      ) : (
+        <OutsideTelegram />
+      )}
+    </MotionConfig>
+  );
+}
+
+function Root() {
+  const { state, loadError, refresh } = useVault();
+  if (state) return <Workspace state={state} />;
+  return loadError ? <LoadFailed error={loadError} onRetry={() => void refresh()} /> : <Loading />;
+}
+
+function Workspace({ state }: { state: VaultState }) {
+  const { capture, loadError } = useVault();
+  const wide = useIsWide();
+  const [section, setSection] = useState<Section>('ideas');
+  const [filter, setFilter] = useState<IdeaFilter>(ALL_IDEAS);
+  const [detail, setDetail] = useState<Detail | null>(null);
+  const [composer, setComposer] = useState<'text' | 'voice' | null>(null);
+
+  const scroller = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    scroller.current?.scrollTo(0, 0);
+  }, [section, filter.projectId]);
+
+  const idea = detail?.type === 'idea' ? state.ideas.find((i) => i.id === detail.id) : undefined;
+  const project = detail?.type === 'project' ? state.projects.find((p) => p.id === detail.id) : undefined;
+  const closeDetail = useCallback(() => setDetail(null), []);
+  const openIdea = useCallback((id: number) => setDetail({ type: 'idea', id }), []);
+  const openProject = useCallback((id: number) => setDetail({ type: 'project', id }), []);
+  useBackButton(Boolean(idea || project) && !wide, closeDetail);
+  useShortcuts({ onCompose: setComposer, onSearch: () => setSection('ideas'), onClose: closeDetail, onOpenIdea: openIdea });
+
+  const go = (next: Section, nextFilter?: IdeaFilter) => {
+    haptics.selection();
+    setSection(next);
+    if (nextFilter) setFilter(nextFilter);
+    setDetail(null);
+  };
+  const submitCapture = async (input: IdeaInput) => {
+    setComposer(null);
+    setSection('ideas');
+    setFilter(ALL_IDEAS);
+    setDetail(null);
+    const created = await capture(input);
+    // Go straight to choosing a project unless something else was opened meanwhile
+    if (created) setDetail((current) => current ?? { type: 'idea', id: created.id });
+  };
+
+  const list = {
+    ideas: <IdeasView state={state} filter={filter} onFilter={setFilter} openId={idea?.id ?? null} onOpen={openIdea} onCapture={() => setComposer('text')} />,
+    projects: <ProjectsView state={state} openId={project?.id ?? null} onOpen={openProject} />,
+    more: <MoreView state={state} />,
+  }[section];
+  const detailKey = `${detail?.type}-${detail?.id}`;
+  const detailView = idea ? (
+    <IdeaDetail key={detailKey} state={state} summary={idea} onClose={closeDetail} />
+  ) : project ? (
+    <ProjectDetail key={detailKey} project={project} onClose={closeDetail} onShowIdeas={(projectId) => go('ideas', { ...ALL_IDEAS, projectId })} />
+  ) : null;
+
+  return (
+    <div
+      className="relative mx-auto flex w-full max-w-2xl overflow-hidden wide:max-w-none"
+      style={{ height: 'var(--app-vh)', paddingTop: 'var(--safe-top)' }}
+    >
+      {wide && <Sidebar state={state} section={section} filter={filter} onGo={go} />}
+
+      <div className="flex min-w-0 flex-1 flex-col wide:w-[380px] wide:flex-none">
+        {loadError && (
+          <p className="shrink-0 bg-fill px-4 py-2 text-center text-sm" role="status">
+            {loadError.isAuth ? loadError.message : 'Немає зв\'язку, показую останні дані'}
+          </p>
         )}
-        <main className="scroll-y relative min-h-0 flex-1">
-          <AnimatePresence mode="popLayout" initial={false} custom={dir}>
+        <main ref={scroller} className="scroll-y relative min-h-0 flex-1">
+          <AnimatePresence mode="popLayout" initial={false}>
             <motion.div
-              key={tab}
-              custom={dir}
-              variants={{
-                enter: (d: number) => ({ opacity: 0, x: 28 * d }),
-                center: { opacity: 1, x: 0 },
-                exit: (d: number) => ({ opacity: 0, x: -28 * d }),
-              }}
-              initial="enter"
-              animate="center"
-              exit="exit"
-              transition={{ duration: 0.2, ease: 'easeOut' }}
-              className="pb-24"
+              key={section}
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18 }}
             >
-              {view}
+              {list}
             </motion.div>
           </AnimatePresence>
         </main>
-
-        {(tab === 'tasks' || tab === 'today') && (
-          <motion.button
-            type="button"
-            aria-label="Додати завдання"
-            whileTap={{ scale: 0.92 }}
-            onClick={() => {
-              haptics.impact('medium');
-              setAdding(true);
-            }}
-            className="fixed right-4 z-10 flex h-14 w-14 items-center justify-center rounded-full bg-accent text-accent-fg"
-            style={{ bottom: 'calc(5rem + env(safe-area-inset-bottom))' }}
-          >
-            <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
-              <path d="M12 5v14M5 12h14" />
-            </svg>
-          </motion.button>
-        )}
-
-        <NavBar items={NAV} active={tab} onChange={changeTab} />
+        <div className="shrink-0 border-t border-line bg-page" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
+          <div className="flex items-center gap-2 px-3 pt-3 wide:pb-3">
+            <button
+              type="button"
+              onClick={() => {
+                haptics.impact('light');
+                setComposer('text');
+              }}
+              className="min-h-13 min-w-0 flex-1 rounded-[20px] bg-card px-5 text-[17px] text-muted"
+            >
+              Що придумав?
+            </button>
+            <IconButton icon="mic" label="Надиктувати ідею" className="h-13 w-13 bg-accent text-accent-fg" onClick={() => setComposer('voice')} />
+          </div>
+          <nav aria-label="Розділи" className="flex wide:hidden">
+            {SECTIONS.map(({ id, label, icon }) => (
+              <button
+                key={id}
+                type="button"
+                aria-current={section === id ? 'page' : undefined}
+                className={`flex min-h-14 flex-1 flex-col items-center justify-center gap-0.5 text-xs font-semibold ${section === id ? '' : 'text-muted'}`}
+                onClick={() => go(id)}
+              >
+                <Icon name={icon} size={24} />
+                {label}
+              </button>
+            ))}
+          </nav>
+        </div>
       </div>
 
-      <BottomSheet open={adding} onClose={() => setAdding(false)} title="Нове завдання">
-        <TaskForm
-          onSubmit={(t) => {
-            add(t);
-            setAdding(false);
-          }}
-        />
-      </BottomSheet>
+      {wide ? (
+        <div className="min-w-0 flex-1 border-l border-line bg-card">
+          {detailView ?? (
+            <p className="flex h-full items-center justify-center px-8 text-center text-muted">
+              {section === 'projects' ? 'Вибери проєкт, щоб побачити його опис' : 'Вибери ідею, щоб побачити план'}
+            </p>
+          )}
+        </div>
+      ) : (
+        <AnimatePresence>
+          {detailView && (
+            <motion.div
+              key={detailKey}
+              className="absolute inset-x-0 bottom-0 z-20 bg-card"
+              style={{ top: 'var(--safe-top)' }}
+              initial={{ x: '100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '100%' }}
+              transition={{ type: 'spring', stiffness: 420, damping: 42 }}
+            >
+              {detailView}
+            </motion.div>
+          )}
+        </AnimatePresence>
+      )}
 
-      <ActionSheet
-        open={selected !== null}
-        title={selected?.title}
-        onClose={() => setSelected(null)}
-        actions={
-          selected
-            ? [
-                { label: selected.done ? 'Позначити невиконаним' : 'Позначити виконаним', onSelect: () => toggle(selected.id) },
-                { label: 'Видалити', destructive: true, onSelect: () => remove(selected.id) },
-              ]
-            : []
-        }
-      />
-    </MotionConfig>
+      <Sheet open={composer !== null} onClose={() => setComposer(null)} title="Нова ідея">
+        <Composer
+          placeholder="Пиши як думається, AI наведе лад"
+          submitLabel="Готово"
+          startWithVoice={composer === 'voice'}
+          onSubmit={(input) => void submitCapture(input)}
+        />
+      </Sheet>
+    </div>
   );
 }
