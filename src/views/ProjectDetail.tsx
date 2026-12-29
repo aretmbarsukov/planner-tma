@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { Project, ProjectContext } from '../api/types';
 import { Button, IconButton } from '../components/Button';
 import { Icon, Spinner } from '../components/Icon';
 import { projectScope } from '../components/ProjectTag';
 import { Sheet } from '../components/Sheet';
 import { plural } from '../lib/format';
+import { readTextFile } from '../lib/textFile';
 import { useVault } from '../store/vault';
 import { openLink } from '../tma/webApp';
 
@@ -12,10 +13,14 @@ type SheetName = 'github' | 'context' | 'delete';
 
 // Same limits as PROJECT_CONTEXT_LIMITS on the server
 const FIELDS: { key: keyof ProjectContext; label: string; placeholder: string; max: number; rows: number }[] = [
-  { key: 'description', label: 'Що це', placeholder: 'Для кого проєкт і що він робить', max: 600, rows: 3 },
-  { key: 'tech_stack', label: 'Стек', placeholder: 'Наприклад: Node.js, React, SQLite', max: 300, rows: 2 },
-  { key: 'goals', label: 'Цілі', placeholder: 'Чого хочеш досягти найближчим часом', max: 600, rows: 3 },
+  { key: 'description', label: 'Що це', placeholder: 'Для кого проєкт і що він робить', max: 30_000, rows: 8 },
+  { key: 'tech_stack', label: 'Стек', placeholder: 'Наприклад: Node.js, React, SQLite', max: 5000, rows: 2 },
+  { key: 'goals', label: 'Цілі', placeholder: 'Чого хочеш досягти найближчим часом', max: 30_000, rows: 4 },
 ];
+
+const DESCRIPTION_MAX = FIELDS[0].max;
+/** Longer texts are collapsed on the project page. */
+const COLLAPSE_OVER = 600;
 
 interface Props {
   project: Project;
@@ -83,7 +88,9 @@ export function ProjectDetail({ project, onClose, onShowIdeas }: Props) {
               {filled.map(({ key, label }) => (
                 <div key={key}>
                   <dt className="text-sm font-semibold text-muted">{label}</dt>
-                  <dd className="whitespace-pre-wrap leading-relaxed">{project[key]}</dd>
+                  <dd>
+                    <LongText key={project.id} text={project[key] ?? ''} />
+                  </dd>
                 </div>
               ))}
             </dl>
@@ -133,9 +140,10 @@ export function ProjectDetail({ project, onClose, onShowIdeas }: Props) {
       <Sheet open={sheet === 'context'} onClose={closeSheet} title="Опис проєкту">
         <ContextForm
           project={project}
-          onSubmit={(context) => {
-            closeSheet();
-            void vault.setProjectContext(project.id, context);
+          onSubmit={async (context) => {
+            const saved = (await vault.setProjectContext(project.id, context)) !== null;
+            if (saved) closeSheet();
+            return saved;
           }}
         />
       </Sheet>
@@ -182,7 +190,7 @@ function GithubForm({ initial, onSubmit }: { initial: string; onSubmit: (url: st
         value={url}
         onChange={(e) => setUrl(e.target.value)}
       />
-      <p className="text-sm text-muted">AI прочитає README, мови й залежності та замінить поточний опис проєкту.</p>
+      <p className="text-sm text-muted">AI прочитає README, мови й залежності та замінить короткий опис проєкту. Довгий опис, який ти додаєш сам, лишиться.</p>
       <Button type="submit" variant="primary" disabled={!valid}>
         Прочитати
       </Button>
@@ -190,26 +198,83 @@ function GithubForm({ initial, onSubmit }: { initial: string; onSubmit: (url: st
   );
 }
 
-function ContextForm({ project, onSubmit }: { project: Project; onSubmit: (context: ProjectContext) => void }) {
+function LongText({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const long = text.length > COLLAPSE_OVER;
+  return (
+    <>
+      <p className={`whitespace-pre-wrap break-words leading-relaxed ${long && !expanded ? 'line-clamp-8' : ''}`}>{text}</p>
+      {long && (
+        <button type="button" className="min-h-11 font-semibold text-project" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? 'Згорнути' : 'Показати повністю'}
+        </button>
+      )}
+    </>
+  );
+}
+
+/** `onSubmit` resolves to false when saving failed: the form then keeps the text. */
+function ContextForm({ project, onSubmit }: { project: Project; onSubmit: (context: ProjectContext) => Promise<boolean> }) {
   const [values, setValues] = useState<ProjectContext>({
     description: project.description ?? '',
     tech_stack: project.tech_stack ?? '',
     goals: project.goals ?? '',
   });
+  const [saving, setSaving] = useState(false);
+  const [fileNote, setFileNote] = useState<string | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  const loadFile = async (file: File) => {
+    try {
+      const text = await readTextFile(file);
+      setValues((current) => ({ ...current, description: text.slice(0, DESCRIPTION_MAX) }));
+      setFileNote(
+        text.length > DESCRIPTION_MAX
+          ? `${file.name}: текст задовгий, взято лише перші ${DESCRIPTION_MAX} символів.`
+          : `${file.name} додано в поле «Що це». Перевір і збережи.`,
+      );
+    } catch (err) {
+      setFileNote(err instanceof Error ? err.message : 'Не вдалося прочитати файл.');
+    }
+  };
+
   return (
     <form
       className="flex flex-col gap-4"
       onSubmit={(e) => {
         e.preventDefault();
-        onSubmit(values);
+        setSaving(true);
+        void onSubmit(values).then((saved) => {
+          if (!saved) setSaving(false);
+        });
       }}
     >
+      <div>
+        {/* No `accept`: some Android file pickers do not know .md and would not let it be chosen */}
+        <input
+          ref={fileInput}
+          type="file"
+          hidden
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (file) void loadFile(file);
+          }}
+        />
+        <Button icon="file" className="w-full" disabled={saving} onClick={() => fileInput.current?.click()}>
+          Завантажити .md файл
+        </Button>
+        <p className="mt-2 text-sm text-muted" role="status">
+          {fileNote ?? 'Текст файлу замінить поле «Що це».'}
+        </p>
+      </div>
       {FIELDS.map(({ key, label, placeholder, max, rows }, i) => (
         <label key={key} className="block">
           <span className="mb-1.5 block font-semibold">{label}</span>
           <textarea
             autoFocus={i === 0}
-            className="field resize-none"
+            disabled={saving}
+            className="field resize-y"
             rows={rows}
             maxLength={max}
             placeholder={placeholder}
@@ -219,7 +284,7 @@ function ContextForm({ project, onSubmit }: { project: Project; onSubmit: (conte
         </label>
       ))}
       {project.has_context && <p className="text-sm text-muted">Щоб AI забув про проєкт, очисть усі поля.</p>}
-      <Button type="submit" variant="primary">
+      <Button type="submit" variant="primary" busyLabel={saving ? 'Зберігаю…' : undefined}>
         Зберегти
       </Button>
     </form>
